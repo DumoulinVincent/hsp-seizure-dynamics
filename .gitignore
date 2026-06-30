@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.egg-info/
+.DS_Store
+*.bak
+# Brian2 network snapshots (large binary, regenerate with Traj_Stoch_inp.ipynb)
+data/*.bri
