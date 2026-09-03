@@ -1,31 +1,3 @@
-"""
-hsp_phase.py
-============
-Two experiments on top of hsp_capacity / hsp_metrics:
-
-  1. PHASE-RESOLVED capacity. How well does HSP maintain IPC across the
-     homeostatic cycle? We use k_AMPA as the cycle phase variable -- it ramps
-     monotonically from a post-burst minimum up to the pre-burst maximum -- and
-     snapshot at three phases:
-         'post_ictal'  (just after a seizure,  k_AMPA near its low)
-         'mid'         (deep interictal / quasi-steady,  k_AMPA mid-range)
-         'pre_ictal'   (close to onset,  k_AMPA near its high)
-     At each snapshot we measure IPC (driven), multi-information (resting),
-     E/I balance, and signal power.
-
-  2. INTERVENTION comparison (incl. mixtures). Same battery of measures across
-     drug specifications, to rank approaches on the IPC-vs-seizure (i.e.
-     capacity-vs-encephalopathy) trade-off.
-
-Throughout we track E/I balance two ways -- activity (E and I population rates)
-and synaptic (k_AMPA vs k_GABA) -- and signal power (fluctuation power of the
-population rate, plus the limit-cycle low-frequency power from the active run).
-
-Brian2 runners can't be unit-tested here; the cycle-analysis, phase-mapping,
-recovery and ranking logic are validated on synthetic traces (see
-test_hsp_phase.py). IPC / multi-information cores were validated earlier.
-"""
-
 import numpy as np
 from hsp_metrics import bin_population, population_information
 from hsp_capacity import make_input_signal, capacity_report
@@ -50,7 +22,7 @@ def _apply_drugs(net, drug):
           benzo      : bool   + benzo_kGABA
           alpha      : input-weight scale (default 1.0)
     """
-    from brian2 import mV, ms
+    from brian2 import mV, ms, second, pA, Hz
     P_E = net['P_E']; PG_E = net['PG_E']
     PG_E.w[:] = drug.get('alpha', 1.0) * float(PG_E.w[0])
     if drug.get('na_blocker', False):
@@ -58,6 +30,11 @@ def _apply_drugs(net, drug):
         P_E.tau_rp_E_var = drug.get('na_refrac_ms', 3.0) * ms
     if drug.get('benzo', False):
         P_E.k_GABA_E_hsp = drug.get('benzo_kGABA', 1.0)
+        P_E.tau_ins_GABA_E = 1e99 * second
+        P_E.tau_int_GABA_E = 1e99 * second
+    if drug.get('dbs', False):
+        net['dbs'].rates   = drug.get('dbs_freq_hz', 120.0) * Hz
+        net['DBS_E'].w_dbs = drug.get('dbs_amp_pA', 30.0) * pA
 
 
 def _freeze_hsp(net):
@@ -209,45 +186,23 @@ def snapshot_at_kphase(net, input_freq_hz, k_target, drug=None,
 def measure_state(net, store_name, u, r0_hz, amp_hz=8.0, step_s=0.05,
                   rest_s=60.0, bin_s=0.1, max_delay=40, to_file=None,
                   burst_rate_hz=50.0):
-    """
-    Restore a (drugged) snapshot, freeze HSP, then:
-      (a) a RESTING window (constant r0) -> multi-information, E/I activity,
-          fluctuation power
-      (b) a DRIVEN probe (rate = r0 + amp*u) -> IPC / linear MC / nonlinear
-    Returns one record with everything, plus a stability flag.
-    """
     from brian2 import second, Hz
-    if to_file:
-        net.restore(store_name, filename=to_file)
-    else:
-        net.restore(store_name)
+
+    def _restore_and_freeze():
+        if to_file:
+            net.restore(store_name, filename=to_file)
+        else:
+            net.restore(store_name)
+        _freeze_hsp(net)          # HSP off; fast state = the snapshot
+
     inp = net['inp']; P_E = net['P_E']
     sp_E = net['sp_exc']; sp_I = net['sp_inh']
     rE_mon = net['rate_pop_mon_E']
-    _freeze_hsp(net)
     rk = _runkw(net)
-    n_E = int(P_E.N)
+    n_E = int(P_E.N); n_I = int(net['P_I'].N)
 
-    # ---- (a) resting window ----
-    inp.rates = r0_hz * Hz
-    t0 = float(net.t / second)
-    net.run(rest_s * second, **rk)
-    t1 = float(net.t / second)
-    siE = np.asarray(sp_E.i); stE = np.asarray(sp_E.t / second)
-    siI = np.asarray(sp_I.i); stI = np.asarray(sp_I.t / second)
-    wE = (stE >= t0) & (stE < t1); wI = (stI >= t0) & (stI < t1)
-    X, _ = bin_population(siE[wE], stE[wE], n_E, t0, t1, bin_s=bin_s)
-    info = population_information(X, tse_samples=10) if X.shape[0] > 3 else \
-        dict(multi_information=np.nan)
-    E_rate = float(wE.sum() / (n_E * rest_s))
-    n_I = int(net['P_I'].N)
-    I_rate = float(wI.sum() / (n_I * rest_s))
-    rest = _trace(rE_mon, 'r_pop_E')
-    rest_t = np.asarray(rE_mon.t / second)
-    rmask = rest_t >= t0
-    rest_power = float(np.var(rest[rmask])) if rmask.any() else np.nan
-
-    # ---- (b) driven probe ----
+    # ===== (b) DRIVEN PROBE — straight off the snapshot ===================
+    _restore_and_freeze()
     t0p = float(net.t / second)
     rates = np.clip(r0_hz + amp_hz * np.asarray(u, float), 0.0, None)
     for k in range(len(u)):
@@ -265,6 +220,25 @@ def measure_state(net, store_name, u, r0_hz, amp_hz=8.0, step_s=0.05,
     burst = bool(np.any(step_rate > burst_rate_hz))
     rep = capacity_report(Xp, u, max_delay=max_delay)
 
+    # ===== (a) RESTING WINDOW — also straight off the snapshot ============
+    _restore_and_freeze()
+    inp.rates = r0_hz * Hz
+    t0 = float(net.t / second)
+    net.run(rest_s * second, **rk)
+    t1 = float(net.t / second)
+    siE = np.asarray(sp_E.i); stE = np.asarray(sp_E.t / second)
+    siI = np.asarray(sp_I.i); stI = np.asarray(sp_I.t / second)
+    wE = (stE >= t0) & (stE < t1); wI = (stI >= t0) & (stI < t1)
+    X, _ = bin_population(siE[wE], stE[wE], n_E, t0, t1, bin_s=bin_s)
+    info = population_information(X, tse_samples=10) if X.shape[0] > 3 else \
+        dict(multi_information=np.nan)
+    E_rate = float(wE.sum() / (n_E * rest_s))
+    I_rate = float(wI.sum() / (n_I * rest_s))
+    rest = _trace(rE_mon, 'r_pop_E')
+    rest_t = np.asarray(rE_mon.t / second)
+    rmask = rest_t >= t0
+    rest_power = float(np.var(rest[rmask])) if rmask.any() else np.nan
+
     return dict(
         multi_information=float(info.get("multi_information", np.nan)),
         linear_mc=rep["linear_mc"], nonlinear=rep["nonlinear"],
@@ -273,7 +247,6 @@ def measure_state(net, store_name, u, r0_hz, amp_hz=8.0, step_s=0.05,
         EI_ratio=float(E_rate / I_rate) if I_rate > 0 else np.nan,
         rest_power=rest_power, burst_during_probe=burst,
         forget_curve=rep["forget_curve"])
-
 
 # ----------------------------------------------------------------------------
 # 4. Phase-resolved capacity across the cycle
@@ -316,6 +289,129 @@ def phase_resolved_capacity(net, input_freq_hz, drug=None,
         rows.append(rec)
     return dict(cycle=cyc, rows=rows, input_freq_hz=input_freq_hz, drug=drug)
 
+
+def _ipc_probe(net, store_name, u, r0_hz, amp_hz=8.0, step_s=0.05,
+               max_delay=40, to_file=None, burst_rate_hz=50.0, rng_seed=None):
+    """Restore a snapshot, freeze HSP, run ONLY the driven probe -> IPC.
+    Cheap; safe to call many times on the same snapshot. rng_seed makes the
+    Poisson realisation independent per seed (seeded AFTER restore so it isn't
+    overwritten by whatever RNG state restore carries)."""
+    from brian2 import second, Hz, seed as b2seed
+    if to_file:
+        net.restore(store_name, filename=to_file)
+    else:
+        net.restore(store_name)
+    _freeze_hsp(net)
+    if rng_seed is not None:
+        b2seed(int(rng_seed))
+    inp = net['inp']; P_E = net['P_E']; sp_E = net['sp_exc']
+    rk = _runkw(net); n_E = int(P_E.N)
+    t0p = float(net.t / second)
+    rates = np.clip(r0_hz + amp_hz * np.asarray(u, float), 0.0, None)
+    for k in range(len(u)):
+        inp.rates = rates[k] * Hz
+        net.run(step_s * second, **rk)
+    siE = np.asarray(sp_E.i); stE = np.asarray(sp_E.t / second)
+    edges = t0p + np.arange(len(u) + 1) * step_s
+    win = (stE >= edges[0]) & (stE < edges[-1])
+    Xp = np.zeros((len(u), n_E))
+    for nrn in range(n_E):
+        ts = stE[win][siE[win] == nrn]
+        if ts.size:
+            Xp[:, nrn], _ = np.histogram(ts, bins=edges)
+    step_rate = Xp.sum(axis=1) / (n_E * step_s)
+    burst = bool(np.any(step_rate > burst_rate_hz))
+    rep = capacity_report(Xp, u, max_delay=max_delay)
+    E_rate_probe = float(Xp.sum() / (n_E * len(u) * step_s))   # Hz, during the probe
+    return dict(ipc_total=rep["ipc_total"], linear_mc=rep["linear_mc"],
+                nonlinear=rep["nonlinear"], state_rank=rep["state_rank"],
+                participation_ratio=rep["participation_ratio"],
+                E_rate_probe=E_rate_probe,
+                burst_during_probe=burst)
+
+
+def phase_capacity_seeded(net, input_freq_hz, seeds, drug=None,
+                          phases=("post_ictal", "mid", "pre_ictal"),
+                          n_steps=2000, amp_hz=8.0, step_s=0.05, max_delay=40,
+                          probe_r0=None, char_kw=None):
+    """Characterise the cycle + snapshot each phase ONCE, then probe every
+    snapshot with every input seed (paired across phases). Non-bursting ->
+    single 'steady' snapshot. probe_r0 overrides the probe operating point
+    (default = input_freq_hz)."""
+    drug = drug or {}; char_kw = char_kw or {}
+    r0 = input_freq_hz if probe_r0 is None else probe_r0
+    cyc = characterize_cycle(net, input_freq_hz, drug=drug, **char_kw)
+    ph_list = ([("steady", 0.5)] if not cyc["is_bursting"]
+               else [(p, _PHASE_FRAC[p]) for p in phases])
+    by_phase = {}
+    for name, frac in ph_list:
+        k_target = cyc["k_lo"] + frac * (cyc["k_hi"] - cyc["k_lo"])
+        snap = snapshot_at_kphase(net, input_freq_hz, k_target, drug=drug,
+                                  store_name=f"phase_{name}")
+        if not snap["found"]:
+            by_phase[name] = dict(found=False, status=snap.get("status"))
+            continue
+        acc = {k: [] for k in ("ipc_total", "linear_mc", "nonlinear", "E_rate_probe",  
+                               "state_rank","participation_ratio", "burst_during_probe")}
+        for s in seeds:
+            u = make_input_signal(n_steps, seed=int(s))
+            r = _ipc_probe(net, snap["store_name"], u, r0_hz=r0, amp_hz=amp_hz,
+                           step_s=step_s, max_delay=max_delay, rng_seed=int(s))
+            for k in acc:
+                acc[k].append(r[k])
+        acc = {k: np.array(v) for k, v in acc.items()}
+        acc.update(found=True, seeds=list(seeds),
+                   k_AMPA=snap["k_AMPA"], k_GABA=snap["k_GABA"])
+        by_phase[name] = acc
+    return dict(cycle=cyc, by_phase=by_phase, input_freq_hz=input_freq_hz,
+                drug=drug)
+
+
+def paired_phase_stats(by_phase, metric="ipc_total", ci=0.95,
+                       contrasts=(("mid", "post_ictal"),
+                                  ("pre_ictal", "mid"),
+                                  ("pre_ictal", "steady"))):
+    """Per-phase mean/SD/SEM/t-CI, and paired contrasts (matched on seed index).
+    Positive mean_diff = first phase > second (the direction you predict)."""
+    from scipy import stats
+    def summarize(x):
+        x = np.asarray(x, float); n = len(x)
+        m = float(np.mean(x))
+        sd = float(np.std(x, ddof=1)) if n > 1 else np.nan
+        sem = sd / np.sqrt(n) if n > 1 else np.nan
+        tcrit = stats.t.ppf(0.5 + ci / 2, n - 1) if n > 1 else np.nan
+        return dict(n=n, mean=m, sd=sd, sem=sem,
+                    lo=m - tcrit * sem, hi=m + tcrit * sem)
+    per_phase = {ph: summarize(v[metric]) for ph, v in by_phase.items()
+                 if v.get("found")}
+    out = {}
+    for a, b in contrasts:
+        if a not in by_phase or b not in by_phase: continue
+        if not (by_phase[a].get("found") and by_phase[b].get("found")): continue
+        xa = np.asarray(by_phase[a][metric], float)
+        xb = np.asarray(by_phase[b][metric], float)
+        d = xa - xb; s = summarize(d)
+        try: p_t = float(stats.ttest_rel(xa, xb).pvalue)
+        except Exception: p_t = np.nan
+        try: p_w = float(stats.wilcoxon(xa, xb).pvalue) if len(d) >= 6 else np.nan
+        except Exception: p_w = np.nan
+        out[f"{a}-{b}"] = dict(mean_diff=s["mean"], sd=s["sd"], sem=s["sem"],
+                               lo=s["lo"], hi=s["hi"], n=s["n"],
+                               p_ttest=p_t, p_wilcoxon=p_w)
+    return dict(per_phase=per_phase, contrasts=out)
+
+
+def run_phase_replication(net, seeds, burst_freq_hz=36.0, steady_freq_hz=40.0,
+                          drug=None, metric="ipc_total", **kw):
+    """Bursting + steady conditions with the SAME seeds -> paired across all
+    four states. Returns raw arrays + per-phase and contrast stats."""
+    burst = phase_capacity_seeded(net, burst_freq_hz, seeds, drug=drug, **kw)
+    steady = phase_capacity_seeded(net, steady_freq_hz, seeds, drug=drug, **kw)
+    by_phase = {}
+    by_phase.update({k: v for k, v in burst["by_phase"].items() if v.get("found")})
+    by_phase.update({k: v for k, v in steady["by_phase"].items() if v.get("found")})
+    return dict(burst=burst, steady=steady, by_phase=by_phase,
+                stats=paired_phase_stats(by_phase, metric=metric))
 
 # ----------------------------------------------------------------------------
 # 5. Intervention comparison (incl. mixtures) + trade-off ranking
